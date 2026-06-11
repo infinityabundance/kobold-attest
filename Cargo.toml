@@ -1,0 +1,17 @@
+[package]
+name = "kobold-attest"
+version = "0.1.0"
+edition = "2021"
+description = "Portable evidence attestations: emit in-toto statements, DSSE envelopes (unsigned by default), and SARIF from courts/casefiles -- the supply-chain-standard wrappers around KOBOLD evidence."
+authors = ["infinityabundance"]
+license = "Apache-2.0"
+repository = "https://github.com/infinityabundance/kobold-attest"
+readme = "README.md"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+kobold-courts = { path = "../kobold-courts" }
