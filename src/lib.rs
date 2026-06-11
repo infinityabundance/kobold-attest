@@ -44,6 +44,34 @@ pub fn intoto_statement(cf: &Casefile) -> Value {
     })
 }
 
+/// in-toto statement over an on-disk **rich** casefile.json (subject digest = sha256 of its EXACT bytes).
+/// Use this when the casefile is produced by kobold-courts so the attestation binds to the real file.
+pub fn intoto_for_casefile(case: &Value, case_bytes: &[u8]) -> Value {
+    let cid = case["case_id"].as_str().unwrap_or("");
+    json!({
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{
+            "name": format!("reports/casefiles/{cid}/casefile.json"),
+            "digest": { "sha256": sha256_hex(case_bytes) }
+        }],
+        "predicateType": "https://kobold/forensic-casefile/v1",
+        "predicate": {
+            "case_id": case["case_id"],
+            "kind": case["kind"],
+            "crate": case["crate"],
+            "crate_version": case["crate_version"],
+            "verdict": case["results"]["verdict"],
+            "replay": case["replay"],
+            "materials": {
+                "claim_ladder_entry_sha256": case["inputs"]["claim_ladder_entry_sha256"],
+                "receipt_sha256": case["inputs"]["receipt_sha256"]
+            },
+            "positive_claim_count": case["positive_claims"].as_array().map(|a| a.len()).unwrap_or(0),
+            "negative_claim_count": case["negative_claims"].as_array().map(|a| a.len()).unwrap_or(0)
+        }
+    })
+}
+
 /// A DSSE envelope over EXACT payload bytes. Unsigned (`signatures: []`) -- sign separately via [`sign`].
 pub fn dsse_envelope(payload: &[u8]) -> Value {
     json!({

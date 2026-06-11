@@ -5,7 +5,7 @@
 //!   kobold-attest verify <env-file> <expected-file> [pk] [keyid]   print the verification state
 //!   kobold-attest emit   --root <repo> --out <dir>           in-toto + DSSE + SARIF per court
 //!   kobold-attest report --root <repo> [--out <f>] [--pk <hex>] [--keyid <id>]   verification report
-use kobold_attest::{sign, Attestation};
+use kobold_attest::sign;
 use kobold_courts::CourtSet;
 use std::path::Path;
 use std::process::exit;
@@ -38,8 +38,9 @@ fn main() {
             println!("{}", sign::verify(&env, &expected, pk.as_ref(), kid));
         }
         "emit" => {
+            // emit intoto + dsse over the RICH casefile.json that kobold-courts wrote (subject = its sha).
             let root = arg_after(&args, "--root").unwrap_or_else(|| ".".into());
-            let out = arg_after(&args, "--out").unwrap_or_else(|| "reports/casefiles".into());
+            let out = arg_after(&args, "--out").unwrap_or_else(|| format!("{root}/reports/casefiles"));
             let cs = match CourtSet::load_root(&root) {
                 Ok(c) => c,
                 Err(e) => {
@@ -48,16 +49,33 @@ fn main() {
                 }
             };
             let mut n = 0;
-            for cf in cs.casefiles() {
-                let att = Attestation::for_casefile(&cf);
-                let dir = Path::new(&out).join(&cf.case_id);
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(dir.join("intoto-statement.json"), &att.intoto_bytes);
-                let _ = std::fs::write(dir.join("dsse-envelope.json"), serde_json::to_vec_pretty(&att.dsse).unwrap_or_default());
-                let _ = std::fs::write(dir.join("sarif.json"), serde_json::to_vec_pretty(&att.sarif).unwrap_or_default());
+            let mut skipped = 0;
+            for court in &cs.ladder.courts {
+                let dir = Path::new(&out).join(&court.id);
+                let case_bytes = match std::fs::read(dir.join("casefile.json")) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                let case: serde_json::Value = match serde_json::from_slice(&case_bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                let intoto = kobold_attest::intoto_for_casefile(&case, &case_bytes);
+                let intoto_bytes = serde_json::to_vec_pretty(&intoto).unwrap_or_default();
+                let _ = std::fs::write(dir.join("intoto-statement.json"), &intoto_bytes);
+                let _ = std::fs::write(
+                    dir.join("dsse-envelope.json"),
+                    serde_json::to_vec_pretty(&kobold_attest::dsse_envelope(&intoto_bytes)).unwrap_or_default(),
+                );
                 n += 1;
             }
-            println!("emitted attestations for {n} court(s) under {out} (unsigned)");
+            println!("emitted attestations over casefile.json for {n} court(s) under {out} (unsigned; {skipped} skipped: no casefile.json -- run `kobold-courts casefile generate` first)");
         }
         "report" => {
             let root = arg_after(&args, "--root").unwrap_or_else(|| ".".into());
