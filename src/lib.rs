@@ -234,12 +234,24 @@ pub mod sign {
     }
 }
 
-/// ENTERPRISE.2 orchestration: verify every casefile's DSSE envelope against its in-toto payload, aggregate
-/// the signature statuses into a verification report. `pk_hex`/`keyid` are optional (unsigned-only repos).
-pub fn build_verification_report(repo_root: impl AsRef<std::path::Path>, pk_hex: Option<&str>, keyid: Option<&str>) -> Value {
+/// Integrity-failure statuses (an artifact that should verify but does not) -> gate red.
+pub const INTEGRITY_FAIL: [&str; 3] = ["signed_unverified", "signed_key_mismatch", "signed_payload_mismatch"];
+const ENTERPRISE2_NON_CLAIMS: [&str; 6] = [
+    "NEG.ENTERPRISE2.NOT_REGULATORY_COMPLIANCE",
+    "NEG.ENTERPRISE2.NOT_PRODUCTION_APPROVAL",
+    "NEG.ENTERPRISE2.NOT_CUSTOMER_ACCEPTANCE",
+    "NEG.ENTERPRISE2.NO_LONG_TERM_KEY_CUSTODY",
+    "NEG.ENTERPRISE2.NO_IDENTITY_TRUST_BEYOND_KEY",
+    "NEG.ENTERPRISE2.NO_SUPPLY_CHAIN_COMPLETENESS",
+];
+
+/// ENTERPRISE.2 orchestration: verify every casefile's DSSE envelope against its in-toto payload and build
+/// the verification report. Emits the `kobold-enterprise2-verification-report-v1` schema (a drop-in for the
+/// former lab/attest/run.py). `pk_hex`/`keyid` are optional (unsigned-only repos); `mode` is the policy mode.
+pub fn build_verification_report(repo_root: impl AsRef<std::path::Path>, mode: &str, pk_hex: Option<&str>, keyid: Option<&str>) -> Value {
     let casedir = repo_root.as_ref().join("reports").join("casefiles");
     let pk = pk_hex.filter(|s| !s.is_empty()).map(sign::pk_from_hex);
-    let mut cases = Vec::new();
+    let mut entries = Vec::new();
     let mut summary: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     if let Ok(rd) = std::fs::read_dir(&casedir) {
         let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -251,8 +263,8 @@ pub fn build_verification_report(repo_root: impl AsRef<std::path::Path>, pk_hex:
                 if let Ok(env) = serde_json::from_str::<sign::Envelope>(&env_s) {
                     let status = sign::verify(&env, &intoto, pk.as_ref(), keyid);
                     *summary.entry(status.to_string()).or_default() += 1;
-                    cases.push(json!({
-                        "case": d.file_name().unwrap_or_default().to_string_lossy(),
+                    entries.push(json!({
+                        "court": d.file_name().unwrap_or_default().to_string_lossy(),
                         "signature_status": status
                     }));
                 }
@@ -260,11 +272,73 @@ pub fn build_verification_report(repo_root: impl AsRef<std::path::Path>, pk_hex:
         }
     }
     json!({
-        "schema": "kobold-attest-verification-report-v1",
+        "schema": "kobold-enterprise2-verification-report-v1",
+        "court": "KOBOLD.ENTERPRISE.2",
+        "signing_mode": mode,
+        "tool": "kobold-attest (rust, ed25519-compact)",
         "tool_available": true,
+        "selftest_passed": sign::selftest() == 0,
+        "casefiles": entries.len(),
         "summary": summary,
-        "cases": cases
+        "entries": entries,
+        "non_claims": ENTERPRISE2_NON_CLAIMS
     })
+}
+
+/// Write the verification report + its generated README under `<root>/reports/signing/`.
+pub fn write_verification_report(repo_root: impl AsRef<std::path::Path>, report: &Value) -> std::io::Result<()> {
+    let dir = repo_root.as_ref().join("reports").join("signing");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("verification-report.json"), serde_json::to_vec_pretty(report).unwrap_or_default())?;
+    let readme = format!(
+        "# ENTERPRISE.2 — signed attestation verification (generated; do not edit)\n\n\
+         Verification of every casefile DSSE envelope against its in-toto payload, by the **Rust** \
+         `kobold-attest` tool (ed25519; no Python crypto). Regenerate with `kobold-attest report --root . --write`.\n\n\
+         - signing mode: **{}**\n- tool available: {}  ·  selftest passed: {}\n- casefiles: {}\n- status summary: `{}`\n\n\
+         `unsigned_no_key_configured` is the **honest default** — not a failure. Set a signed policy + key to \
+         produce `signed_verified`. No regulatory/production/customer-acceptance/key-custody/supply-chain claim.\n",
+        report["signing_mode"].as_str().unwrap_or("unsigned"),
+        report["tool_available"], report["selftest_passed"],
+        report["casefiles"], serde_json::to_string(&report["summary"]).unwrap_or_default()
+    );
+    std::fs::write(dir.join("README.md"), readme)?;
+    Ok(())
+}
+
+/// The ENTERPRISE.2 gate: on-disk report == fresh re-verification; no integrity failure; selftest passes.
+/// Returns (exit_code, message). Mirrors the former lab/attest/run.py check.
+pub fn check_verification(repo_root: impl AsRef<std::path::Path>, mode: &str, pk_hex: Option<&str>, keyid: Option<&str>) -> (i32, String) {
+    let root = repo_root.as_ref();
+    let rep_path = root.join("reports").join("signing").join("verification-report.json");
+    let on_disk: Value = match std::fs::read_to_string(&rep_path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+        Some(v) => v,
+        None => return (1, "GATE: reports/signing/verification-report.json missing".into()),
+    };
+    let fresh = build_verification_report(root, mode, pk_hex, keyid);
+    let mut bad = 0;
+    let mut msg = String::new();
+    if on_disk["entries"] != fresh["entries"] {
+        bad += 1;
+        msg.push_str("GATE: verification-report.json differs from a fresh re-verification (stale or hand-edited)\n");
+    }
+    if let Some(arr) = fresh["entries"].as_array() {
+        for e in arr {
+            let st = e["signature_status"].as_str().unwrap_or("");
+            if INTEGRITY_FAIL.contains(&st) {
+                bad += 1;
+                msg.push_str(&format!("GATE: {} integrity failure: {st}\n", e["court"]));
+            }
+        }
+    }
+    if sign::selftest() != 0 {
+        bad += 1;
+        msg.push_str("GATE: kobold-attest selftest FAILED\n");
+    }
+    if bad > 0 {
+        (1, format!("{msg}!! {bad} ENTERPRISE.2 finding(s)"))
+    } else {
+        (0, format!("ENTERPRISE.2: verification report fresh, no integrity failure, selftest passed ({} casefiles, {mode} mode)", fresh["casefiles"]))
+    }
 }
 
 #[cfg(test)]
