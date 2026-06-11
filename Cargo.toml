@@ -7,7 +7,6 @@ authors = ["infinityabundance"]
 license = "Apache-2.0"
 repository = "https://github.com/infinityabundance/kobold-attest"
 readme = "README.md"
-publish = false
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -16,4 +15,4 @@ sha2 = "0.10"
 base64 = "0.22"
 ed25519-compact = "2.3"
 hex = "0.4"
-kobold-courts = { path = "../kobold-courts" }
+kobold-courts = "0.1"
